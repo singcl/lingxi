@@ -45,7 +45,9 @@ cargo run -p xtask -- check      # fmt + clippy + test
 
 ## 当前实现说明
 
-- 传输层暂为**明文 HTTP**，TLS + 指纹校验在 M1 第二阶段接入，接口形状不变。
+- 传输层为 **TLS 1.2/1.3**（rustls + ring），证书首次启动自动生成并持久化到配置目录，指纹随 UDP announce 广播。
+- 指纹校验采用 **TOFU**：`send --fingerprint <64位hex>` 严格比对，不传则接受任意自签证书（首次连接用）。
+- 指纹不匹配返回 `ERR_TLS_FINGERPRINT`，连接直接中止。
 - `auto_accept` 默认 `true`（骨架阶段免去确认交互），正式版默认改为 `false` 并要求用户确认。
 - C 头文件由 cbindgen 生成，需先 `cargo install cbindgen`。
 
@@ -57,6 +59,8 @@ cargo run -p xtask -- check      # fmt + clippy + test
 | POST | `/api/lingxi/v1/prepare-upload` | 提交文件清单，换取 sessionId 与令牌 |
 | POST | `/api/lingxi/v1/upload?sessionId=&fileId=&token=` | 流式上传单个文件 |
 
-发现：UDP 组播 `224.0.0.167:53317`，2s 心跳，15s 过期。
+发现：UDP 组播 `224.0.0.167:53317`，2s 心跳，15s 过期，报文携带证书指纹。
+
+连接：HTTPS，自签证书 + SHA-256 指纹固定（TOFU）。
 
 详见 [docs/开发方案.md](docs/开发方案.md) 与 [docs/工程规范.md](docs/工程规范.md)。

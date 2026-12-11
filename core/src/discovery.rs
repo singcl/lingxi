@@ -30,6 +30,9 @@ pub struct Announce {
     pub device_id: String,
     pub port: u16,
     pub protocol: String,
+    /// 本机证书指纹（SHA-256 hex），供对端建立连接时校验。
+    #[serde(default)]
+    pub fingerprint: String,
     #[serde(default)]
     pub announce: bool,
 }
@@ -62,6 +65,7 @@ pub fn bind_udp(port: u16) -> Result<UdpSocket> {
 /// 启动发现服务，三个后台任务：广播、接收、过期清理。
 pub async fn start(
     cfg: &Config,
+    fingerprint: &str,
     events: mpsc::UnboundedSender<Event>,
     devices: DeviceMap,
 ) -> Result<()> {
@@ -73,13 +77,15 @@ pub async fn start(
     let ann_sock = sock.clone();
     let alias = cfg.alias.clone();
     let device_id = cfg.device_id.clone();
+    let fingerprint = fingerprint.to_string();
     let port = cfg.port;
     tokio::spawn(async move {
         let payload = match serde_json::to_vec(&Announce {
             alias,
             device_id,
             port,
-            protocol: "http".to_string(),
+            protocol: "https".to_string(),
+            fingerprint,
             announce: true,
         }) {
             Ok(v) => v,
@@ -121,6 +127,7 @@ pub async fn start(
                         alias: parsed.alias,
                         ip: from.ip().to_string(),
                         port: parsed.port,
+                        fingerprint: parsed.fingerprint,
                     };
                     let is_new = {
                         let mut map = devs.write().await;
@@ -178,12 +185,16 @@ pub async fn discover_once(port: u16, duration: Duration) -> Result<Vec<Device>>
         alias: "scanner".to_string(),
         port,
         save_dir: std::env::temp_dir(),
+        cert_dir: std::env::temp_dir().join("lingxi-scanner-certs"),
         device_id: uuid::Uuid::new_v4().to_string(),
         auto_accept: false,
     };
+    let identity = crate::tls::load_or_create(&cfg.cert_dir)?;
+    let fingerprint = crate::tls::to_hex(&identity.fingerprint);
+
     let (tx, _rx) = mpsc::unbounded_channel();
     let devices: DeviceMap = Arc::new(RwLock::new(HashMap::new()));
-    start(&cfg, tx, devices.clone()).await?;
+    start(&cfg, &fingerprint, tx, devices.clone()).await?;
     tokio::time::sleep(duration).await;
 
     let map = devices.read().await;

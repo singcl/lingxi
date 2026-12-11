@@ -49,6 +49,9 @@ enum Cmd {
         file: PathBuf,
         #[arg(long, default_value_t = lingxi_core::DEFAULT_PORT)]
         port: u16,
+        /// 对端证书指纹（64 位 hex），不传则为 TOFU 信任首次连接
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
 }
 
@@ -91,16 +94,34 @@ async fn main() -> anyhow::Result<()> {
                 println!("no device found");
             }
             for d in devices {
-                println!("{}\t{}:{}\t{}", d.alias, d.ip, d.port, d.id);
+                let fp = if d.fingerprint.len() >= 16 {
+                    &d.fingerprint[..16]
+                } else {
+                    d.fingerprint.as_str()
+                };
+                println!("{}\t{}:{}\t{}\t{}", d.alias, d.ip, d.port, fp, d.id);
             }
         }
-        Cmd::Send { target, file, port } => {
+        Cmd::Send {
+            target,
+            file,
+            port,
+            fingerprint,
+        } => {
             let addr_str = if target.contains(':') {
                 target.clone()
             } else {
                 format!("{target}:{port}")
             };
             let addr: SocketAddr = addr_str.parse()?;
+
+            let expected = match fingerprint {
+                Some(hex) => Some(lingxi_core::tls::from_hex(&hex)?),
+                None => {
+                    println!("warning: no --fingerprint given, trusting peer certificate (TOFU)");
+                    None
+                }
+            };
 
             let (tx, mut rx) = mpsc::unbounded_channel::<lingxi_core::event::Event>();
             tokio::spawn(async move {
@@ -110,7 +131,7 @@ async fn main() -> anyhow::Result<()> {
             });
 
             println!("sending {} -> {}", file.display(), addr);
-            protocol::send_file(addr, &file, tx).await?;
+            protocol::send_file(addr, &file, expected, tx).await?;
             println!("done");
         }
     }

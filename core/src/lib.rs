@@ -14,6 +14,7 @@ pub mod event;
 pub mod ffi;
 pub mod platform;
 pub mod protocol;
+pub mod tls;
 
 pub use error::{CoreError, Result};
 

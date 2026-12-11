@@ -101,7 +101,7 @@ async fn info(State(s): State<Arc<ServerState>>) -> impl IntoResponse {
         "alias": s.alias,
         "deviceId": s.device_id,
         "port": s.port,
-        "protocol": "http",
+        "protocol": "https",
         "version": crate::VERSION,
     }))
 }
@@ -146,6 +146,7 @@ async fn prepare(
                 alias: req.alias.clone(),
                 ip: String::new(),
                 port: 0,
+                fingerprint: String::new(),
             },
             files: briefs,
             total_size: total,
@@ -281,6 +282,11 @@ pub async fn serve(
     cfg.validate()?;
     tokio::fs::create_dir_all(&cfg.save_dir).await?;
 
+    // 证书：不存在则生成并持久化，指纹随 announce 广播
+    let identity = crate::tls::load_or_create(&cfg.cert_dir)?;
+    let tls_config = crate::tls::server_config(&identity)?;
+    let fingerprint_hex = crate::tls::to_hex(&identity.fingerprint);
+
     let state = Arc::new(ServerState {
         alias: cfg.alias.clone(),
         device_id: cfg.device_id.clone(),
@@ -294,34 +300,52 @@ pub async fn serve(
     let app = router(state);
 
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port));
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-        CoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("bind {addr} failed: {e}"),
-        ))
-    })?;
+    // 提前探测端口占用，给调用方一个明确的错误
+    {
+        let probe = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("bind {addr} failed: {e}"),
+            ))
+        })?;
+        drop(probe);
+    }
 
-    discovery::start(&cfg, events.clone(), devices).await?;
+    discovery::start(&cfg, &fingerprint_hex, events.clone(), devices).await?;
 
     let _ = events.send(Event::CoreReady {
         version: crate::VERSION.to_string(),
         device_id: cfg.device_id.clone(),
         alias: cfg.alias.clone(),
         port: cfg.port,
+        fingerprint: fingerprint_hex.clone(),
     });
 
-    tracing::info!("lingxi core serving on {addr}, save_dir={:?}", cfg.save_dir);
+    tracing::info!(
+        "lingxi core serving on https://{addr}, fingerprint={}, save_dir={:?}",
+        &fingerprint_hex[..16],
+        cfg.save_dir
+    );
 
-    axum::serve(listener, app).await.map_err(CoreError::Io)?;
+    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(tls_config);
+    axum_server::bind_rustls(addr, rustls_config)
+        .serve(app.into_make_service())
+        .await
+        .map_err(CoreError::Io)?;
     Ok(())
 }
 
 // ---------- 客户端 ----------
 
-/// 向目标设备发送单个文件。第一版串行，多文件由调用方循环。
+/// 向目标设备发送单个文件。
+///
+/// `expected_fingerprint` 为对端证书指纹：
+/// - `Some` 时严格校验，不匹配则握手失败（`ERR_TLS_FINGERPRINT`）
+/// - `None` 时进入 TOFU 模式，接受任意自签证书（首次连接）
 pub async fn send_file(
     target: SocketAddr,
     path: &Path,
+    expected_fingerprint: Option<[u8; 32]>,
     events: mpsc::UnboundedSender<Event>,
 ) -> Result<()> {
     let meta = tokio::fs::metadata(path).await?;
@@ -333,10 +357,12 @@ pub async fn send_file(
         .map(|s| s.to_string_lossy().to_string())
         .ok_or_else(|| CoreError::InvalidArgument("no file name".into()))?;
 
+    let tls = crate::tls::client_config(expected_fingerprint)?;
     let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(120))
         .build()?;
-    let base = format!("http://{target}");
+    let base = format!("https://{target}");
 
     // 1. 探测对端
     let _info: serde_json::Value = client

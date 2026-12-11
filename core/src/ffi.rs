@@ -200,17 +200,23 @@ pub extern "C" fn lingxi_core_start_discovery(_handle: *const c_char) -> *mut c_
 ///
 /// - `target`：`"ip:port"`，例如 `192.168.1.8:53317`
 /// - `file`：本地文件绝对路径
+/// - `fingerprint`：对端证书指纹（64 位 hex）。传 NULL 或空串进入 TOFU 模式
 #[no_mangle]
 pub extern "C" fn lingxi_core_send(
     _handle: *const c_char,
     target: *const c_char,
     file: *const c_char,
+    fingerprint: *const c_char,
 ) -> *mut c_char {
-    let r = panic::catch_unwind(AssertUnwindSafe(|| send_inner(target, file)));
+    let r = panic::catch_unwind(AssertUnwindSafe(|| send_inner(target, file, fingerprint)));
     r.unwrap_or_else(|_| err_json("ERR_PANIC", "panic during send"))
 }
 
-fn send_inner(target: *const c_char, file: *const c_char) -> *mut c_char {
+fn send_inner(
+    target: *const c_char,
+    file: *const c_char,
+    fingerprint: *const c_char,
+) -> *mut c_char {
     let rt = match RUNTIME.get() {
         Some(rt) => rt,
         None => return err_json("ERR_INIT", "core not initialized"),
@@ -223,13 +229,20 @@ fn send_inner(target: *const c_char, file: *const c_char) -> *mut c_char {
         Ok(a) => a,
         Err(e) => return err_json("ERR_INVALID_ARG", &format!("bad target: {e}")),
     };
+    let expected = match unsafe { cstr_to_str(fingerprint) } {
+        Some(s) if !s.trim().is_empty() => match crate::tls::from_hex(s) {
+            Ok(fp) => Some(fp),
+            Err(e) => return err_json(e.code(), &e.to_string()),
+        },
+        _ => None,
+    };
     let path = PathBuf::from(file);
     let tx = match EVENTS.get() {
         Some(t) => t.clone(),
         None => return err_json("ERR_INIT", "core not initialized"),
     };
 
-    match rt.block_on(crate::protocol::send_file(addr, &path, tx)) {
+    match rt.block_on(crate::protocol::send_file(addr, &path, expected, tx)) {
         Ok(()) => ok_json(serde_json::json!({"sent": true})),
         Err(e) => err_json(e.code(), &e.to_string()),
     }

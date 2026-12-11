@@ -10,6 +10,9 @@ pub struct Device {
     pub alias: String,
     pub ip: String,
     pub port: u16,
+    /// 对端证书指纹（SHA-256 hex），用于连接时校验。
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// core 主动推送给 UI 的事件。
@@ -25,6 +28,7 @@ pub enum Event {
         device_id: String,
         alias: String,
         port: u16,
+        fingerprint: String,
     },
 
     /// 发现一台新设备。
