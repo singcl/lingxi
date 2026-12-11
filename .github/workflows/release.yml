@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    # 每晚 18:00 UTC（北京时间 02:00）跑一次完整构建矩阵
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build / ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: lingxi-windows-x64
+            bin: lingxi.exe
+            lib: lingxi_core.dll
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: lingxi-macos-arm64
+            bin: lingxi
+            lib: liblingxi_core.dylib
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: lingxi-linux-x64
+            bin: lingxi
+            lib: liblingxi_core.so
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: build
+        run: cargo build --release --target ${{ matrix.target }} -p lingxi_cli -p lingxi_core
+
+      - name: package
+        shell: bash
+        run: |
+          set -e
+          version="${GITHUB_REF_NAME:-nightly}"
+          out="dist/${matrix_artifact}"
+          mkdir -p "$out"
+          cp "target/${matrix_target}/release/${matrix_bin}" "$out/" || true
+          cp "target/${matrix_target}/release/${matrix_lib}" "$out/" || true
+          ls -la "$out"
+        env:
+          matrix_artifact: ${{ matrix.artifact }}
+          matrix_target: ${{ matrix.target }}
+          matrix_bin: ${{ matrix.bin }}
+          matrix_lib: ${{ matrix.lib }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: publish release assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: checksums
+        run: |
+          cd dist
+          find . -type f -exec sha256sum {} \; > SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/**/*
+            dist/SHA256SUMS
+          generate_release_notes: true

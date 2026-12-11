@@ -1,5 +1,7 @@
 # lingxi（灵犀）
 
+[![CI](https://github.com/singcl/lingxi/actions/workflows/ci.yml/badge.svg)](https://github.com/singcl/lingxi/actions/workflows/ci.yml)
+
 局域网内设备直传文件：无账号、无服务器、不经过云端。
 
 > 工程名 `lingxi`，中文名「灵犀」——心有灵犀一点通。
