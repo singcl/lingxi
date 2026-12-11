@@ -91,6 +91,48 @@ async fn rejects_mismatched_fingerprint() {
     assert_eq!(err.code(), "ERR_TLS_FINGERPRINT", "actual: {err}");
 }
 
+#[tokio::test]
+async fn sends_directory_with_structure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let recv_dir = tmp.path().join("recv");
+    let src_root = tmp.path().join("docs");
+    tokio::fs::create_dir_all(src_root.join("img"))
+        .await
+        .expect("mkdir");
+    tokio::fs::write(src_root.join("readme.md"), b"# docs")
+        .await
+        .expect("write");
+    tokio::fs::write(src_root.join("img/1.png"), b"png-bytes")
+        .await
+        .expect("write");
+
+    let port = pick_port();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let devices: DeviceMap = Arc::new(RwLock::new(HashMap::new()));
+    let cfg = test_config(port, recv_dir.clone(), tmp.path().join("certs"));
+
+    tokio::spawn(async move {
+        let _ = protocol::serve(cfg, tx, devices).await;
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let (stx, _srx) = mpsc::unbounded_channel();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    protocol::send_paths(addr, &[src_root], None, stx)
+        .await
+        .expect("send dir");
+
+    // 目录结构应被保留
+    let readme = tokio::fs::read(recv_dir.join("docs/readme.md"))
+        .await
+        .expect("readme");
+    assert_eq!(readme, b"# docs");
+    let img = tokio::fs::read(recv_dir.join("docs/img/1.png"))
+        .await
+        .expect("img");
+    assert_eq!(img, b"png-bytes");
+}
+
 #[test]
 fn sanitize_rejects_traversal_and_reserved() {
     use lingxi_core::protocol::sanitize_file_name;

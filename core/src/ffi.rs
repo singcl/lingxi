@@ -196,7 +196,7 @@ pub extern "C" fn lingxi_core_start_discovery(_handle: *const c_char) -> *mut c_
     r.unwrap_or_else(|_| err_json("ERR_PANIC", "panic in start_discovery"))
 }
 
-/// 发送文件。
+/// 发送单个文件。
 ///
 /// - `target`：`"ip:port"`，例如 `192.168.1.8:53317`
 /// - `file`：本地文件绝对路径
@@ -208,13 +208,53 @@ pub extern "C" fn lingxi_core_send(
     file: *const c_char,
     fingerprint: *const c_char,
 ) -> *mut c_char {
-    let r = panic::catch_unwind(AssertUnwindSafe(|| send_inner(target, file, fingerprint)));
+    let r = panic::catch_unwind(AssertUnwindSafe(|| {
+        send_single_inner(target, file, fingerprint)
+    }));
     r.unwrap_or_else(|_| err_json("ERR_PANIC", "panic during send"))
 }
 
-fn send_inner(
+/// 发送一批文件或目录。
+///
+/// - `paths_json`：JSON 数组，元素为文件或目录的绝对路径；
+///   目录会递归展开，接收端保留相对目录结构
+#[no_mangle]
+pub extern "C" fn lingxi_core_send_paths(
+    _handle: *const c_char,
+    target: *const c_char,
+    paths_json: *const c_char,
+    fingerprint: *const c_char,
+) -> *mut c_char {
+    let r = panic::catch_unwind(AssertUnwindSafe(|| {
+        send_paths_ptr_inner(target, paths_json, fingerprint)
+    }));
+    r.unwrap_or_else(|_| err_json("ERR_PANIC", "panic during send"))
+}
+
+/// 私有：解引用单文件指针后走批量通道。
+fn send_single_inner(
     target: *const c_char,
     file: *const c_char,
+    fingerprint: *const c_char,
+) -> *mut c_char {
+    let path = unsafe { cstr_to_str(file) }.unwrap_or("");
+    let paths_json = serde_json::json!([path]).to_string();
+    send_paths_inner(target, &paths_json, fingerprint)
+}
+
+/// 私有：解引用路径数组指针。
+fn send_paths_ptr_inner(
+    target: *const c_char,
+    paths_json: *const c_char,
+    fingerprint: *const c_char,
+) -> *mut c_char {
+    let json = unsafe { cstr_to_str(paths_json) }.unwrap_or("[]");
+    send_paths_inner(target, json, fingerprint)
+}
+
+fn send_paths_inner(
+    target: *const c_char,
+    paths_json: &str,
     fingerprint: *const c_char,
 ) -> *mut c_char {
     let rt = match RUNTIME.get() {
@@ -223,7 +263,6 @@ fn send_inner(
     };
 
     let target = unsafe { cstr_to_str(target) }.unwrap_or("");
-    let file = unsafe { cstr_to_str(file) }.unwrap_or("");
 
     let addr: SocketAddr = match target.parse() {
         Ok(a) => a,
@@ -236,13 +275,16 @@ fn send_inner(
         },
         _ => None,
     };
-    let path = PathBuf::from(file);
+    let paths: Vec<PathBuf> = match serde_json::from_str(paths_json) {
+        Ok(v) => v,
+        Err(e) => return err_json("ERR_INVALID_ARG", &format!("bad paths json: {e}")),
+    };
     let tx = match EVENTS.get() {
         Some(t) => t.clone(),
         None => return err_json("ERR_INIT", "core not initialized"),
     };
 
-    match rt.block_on(crate::protocol::send_file(addr, &path, expected, tx)) {
+    match rt.block_on(crate::protocol::send_paths(addr, &paths, expected, tx)) {
         Ok(()) => ok_json(serde_json::json!({"sent": true})),
         Err(e) => err_json(e.code(), &e.to_string()),
     }

@@ -31,8 +31,9 @@ cargo run -p lingxi_cli -- serve --dir ./received
 # 终端 B：扫描设备
 cargo run -p lingxi_cli -- discover --seconds 3
 
-# 终端 B：发送文件
+# 终端 B：发送（可多文件 / 目录，目录递归展开并保留相对结构）
 cargo run -p lingxi_cli -- send 127.0.0.1 ./Cargo.toml
+cargo run -p lingxi_cli -- send 127.0.0.1 ./docs ./Cargo.toml
 ```
 
 同机自测时用 `127.0.0.1`，跨设备时用扫描到的 IP。
@@ -56,7 +57,7 @@ cargo run -p xtask -- check      # fmt + clippy + test
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/lingxi/v1/info` | 设备信息 |
-| POST | `/api/lingxi/v1/prepare-upload` | 提交文件清单，换取 sessionId 与令牌 |
+| POST | `/api/lingxi/v1/prepare-upload` | 提交文件清单（含 `relativePath`，决定接收端落盘位置），换取 sessionId 与令牌 |
 | POST | `/api/lingxi/v1/upload?sessionId=&fileId=&token=` | 流式上传单个文件 |
 
 发现：UDP 组播 `224.0.0.167:53317`，2s 心跳，15s 过期，报文携带证书指纹。

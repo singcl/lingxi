@@ -15,6 +15,7 @@ pub mod ffi;
 pub mod platform;
 pub mod protocol;
 pub mod tls;
+pub mod transfer;
 
 pub use error::{CoreError, Result};
 

@@ -32,6 +32,9 @@ pub struct FileMeta {
     pub id: String,
     pub file_name: String,
     pub size: u64,
+    /// 相对路径（`/` 分隔），用于还原目录结构；缺省时按 fileName 平铺保存
+    #[serde(default)]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,7 +167,7 @@ async fn upload(
     Query(q): Query<UploadQuery>,
     body: Body,
 ) -> std::result::Result<StatusCode, AppError> {
-    let (file_name, total) = {
+    let (file_name, relative, total) = {
         let sessions = s.sessions.lock().await;
         let sess = sessions.get(&q.session_id).ok_or(AppError(
             StatusCode::NOT_FOUND,
@@ -174,17 +177,27 @@ async fn upload(
             .files
             .get(&q.file_id)
             .ok_or(AppError(StatusCode::NOT_FOUND, "unknown file".to_string()))?;
-        (meta.file_name.clone(), meta.size)
+        (
+            meta.file_name.clone(),
+            meta.relative_path.clone(),
+            meta.size,
+        )
     };
 
-    let safe_name = sanitize_file_name(&file_name)
+    let rel = relative.unwrap_or(file_name);
+    let safe_rel = crate::transfer::sanitize_relative_path(&rel)
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     tokio::fs::create_dir_all(&s.save_dir)
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let dest = s.save_dir.join(&safe_name);
+    let dest = s.save_dir.join(&safe_rel);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
     let mut file = tokio::fs::File::create(&dest)
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -337,30 +350,28 @@ pub async fn serve(
 
 // ---------- 客户端 ----------
 
-/// 向目标设备发送单个文件。
+/// 向目标设备发送一批文件/目录（目录递归展开，保留相对结构）。
 ///
 /// `expected_fingerprint` 为对端证书指纹：
 /// - `Some` 时严格校验，不匹配则握手失败（`ERR_TLS_FINGERPRINT`）
 /// - `None` 时进入 TOFU 模式，接受任意自签证书（首次连接）
-pub async fn send_file(
+pub async fn send_paths(
     target: SocketAddr,
-    path: &Path,
+    paths: &[PathBuf],
     expected_fingerprint: Option<[u8; 32]>,
     events: mpsc::UnboundedSender<Event>,
 ) -> Result<()> {
-    let meta = tokio::fs::metadata(path).await?;
-    if !meta.is_file() {
-        return Err(CoreError::InvalidArgument("not a regular file".into()));
+    let entries = crate::transfer::collect(paths)?;
+    if entries.is_empty() {
+        return Err(CoreError::InvalidArgument("no files to send".into()));
     }
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .ok_or_else(|| CoreError::InvalidArgument("no file name".into()))?;
+    let total: u64 = entries.iter().map(|e| e.size).sum();
+    let count = entries.len();
 
     let tls = crate::tls::client_config(expected_fingerprint)?;
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(600))
         .build()?;
     let base = format!("https://{target}");
 
@@ -373,16 +384,19 @@ pub async fn send_file(
         .json()
         .await?;
 
-    // 2. 提交清单，拿会话与令牌
+    // 2. 提交完整清单，一次性拿会话与所有令牌
     let mut files = HashMap::new();
-    files.insert(
-        "f1".to_string(),
-        FileMeta {
-            id: "f1".to_string(),
-            file_name: name,
-            size: meta.len(),
-        },
-    );
+    for e in &entries {
+        files.insert(
+            e.id.clone(),
+            FileMeta {
+                id: e.id.clone(),
+                file_name: e.file_name.clone(),
+                size: e.size,
+                relative_path: Some(e.relative_path.clone()),
+            },
+        );
+    }
     let prep = PrepareRequest {
         alias: "sender".to_string(),
         files,
@@ -396,32 +410,83 @@ pub async fn send_file(
         .json()
         .await?;
 
-    let token = resp
-        .files
-        .get("f1")
-        .cloned()
-        .ok_or(CoreError::PeerRejected)?;
+    let session_id = resp.session_id.clone();
+    let mut sent_total: u64 = 0;
 
-    // 3. 流式上传
-    let file = tokio::fs::File::open(path).await?;
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = reqwest::Body::wrap_stream(stream);
+    // 3. 逐文件流式上传，边传边报进度
+    for e in &entries {
+        let token = resp
+            .files
+            .get(&e.id)
+            .cloned()
+            .ok_or(CoreError::PeerRejected)?;
 
-    let url = format!(
-        "{base}/api/lingxi/v1/upload?sessionId={}&fileId=f1&token={}",
-        resp.session_id, token
-    );
-    let res = client.post(url).body(body).send().await?;
-    if !res.status().is_success() {
-        return Err(CoreError::Http(format!("upload failed: {}", res.status())));
+        let file = tokio::fs::File::open(&e.abs_path).await?;
+        let reader = tokio_util::io::ReaderStream::new(file);
+
+        let ev = events.clone();
+        let sid = session_id.clone();
+        let fid = e.id.clone();
+        let file_total = e.size;
+        let mut sent_file: u64 = 0;
+        let mut last_report: u64 = 0;
+
+        let stream = reader.map(move |chunk| {
+            if let Ok(ref buf) = chunk {
+                sent_file += buf.len() as u64;
+                if sent_file - last_report >= 256 * 1024 || sent_file == file_total {
+                    last_report = sent_file;
+                    let _ = ev.send(Event::Progress {
+                        session_id: sid.clone(),
+                        file_id: fid.clone(),
+                        direction: Direction::Send,
+                        sent: sent_file,
+                        total: file_total,
+                    });
+                }
+            }
+            chunk
+        });
+
+        let body = reqwest::Body::wrap_stream(stream);
+        let url = format!(
+            "{base}/api/lingxi/v1/upload?sessionId={}&fileId={}&token={}",
+            session_id, e.id, token
+        );
+        let res = client.post(url).body(body).send().await?;
+        if !res.status().is_success() {
+            return Err(CoreError::Http(format!(
+                "upload {} failed: {}",
+                e.relative_path,
+                res.status()
+            )));
+        }
+
+        sent_total += e.size;
+        let _ = events.send(Event::SessionProgress {
+            session_id: session_id.clone(),
+            direction: Direction::Send,
+            sent: sent_total,
+            total,
+        });
     }
 
     let _ = events.send(Event::SessionDone {
-        session_id: resp.session_id,
+        session_id,
         direction: Direction::Send,
-        files: 1,
-        bytes: meta.len(),
+        files: count,
+        bytes: total,
     });
 
     Ok(())
+}
+
+/// 单文件发送（`send_paths` 的便捷包装）。
+pub async fn send_file(
+    target: SocketAddr,
+    path: &Path,
+    expected_fingerprint: Option<[u8; 32]>,
+    events: mpsc::UnboundedSender<Event>,
+) -> Result<()> {
+    send_paths(target, &[path.to_path_buf()], expected_fingerprint, events).await
 }

@@ -13,6 +13,7 @@
         "device_lost",
         "incoming_request",
         "progress",
+        "session_progress",
         "file_done",
         "session_done",
         "error"
@@ -36,6 +37,18 @@
         "properties": {
           "sessionId": { "type": "string" },
           "fileId": { "type": "string" },
+          "direction": { "enum": ["send", "receive"] },
+          "sent": { "type": "integer", "minimum": 0 },
+          "total": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+    {
+      "if": { "properties": { "type": { "const": "session_progress" } } },
+      "then": {
+        "required": ["sessionId", "direction", "sent", "total"],
+        "properties": {
+          "sessionId": { "type": "string" },
           "direction": { "enum": ["send", "receive"] },
           "sent": { "type": "integer", "minimum": 0 },
           "total": { "type": "integer", "minimum": 0 }

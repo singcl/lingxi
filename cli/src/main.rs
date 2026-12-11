@@ -41,12 +41,13 @@ enum Cmd {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// 发送文件到指定设备
+    /// 发送文件或目录到指定设备（目录会递归展开）
     Send {
         /// 目标地址，形如 192.168.1.8 或 192.168.1.8:53317
         target: String,
-        /// 本地文件路径
-        file: PathBuf,
+        /// 一个或多个文件/目录路径
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
         #[arg(long, default_value_t = lingxi_core::DEFAULT_PORT)]
         port: u16,
         /// 对端证书指纹（64 位 hex），不传则为 TOFU 信任首次连接
@@ -104,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Send {
             target,
-            file,
+            paths,
             port,
             fingerprint,
         } => {
@@ -130,8 +131,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             });
 
-            println!("sending {} -> {}", file.display(), addr);
-            protocol::send_file(addr, &file, expected, tx).await?;
+            println!("sending {} item(s) -> {}", paths.len(), addr);
+            protocol::send_paths(addr, &paths, expected, tx).await?;
             println!("done");
         }
     }

@@ -58,6 +58,15 @@ pub enum Event {
         total: u64,
     },
 
+    /// 会话级进度（跨文件累计），用于总进度条。
+    #[serde(rename_all = "camelCase")]
+    SessionProgress {
+        session_id: String,
+        direction: Direction,
+        sent: u64,
+        total: u64,
+    },
+
     /// 单个文件落盘完成。
     #[serde(rename_all = "camelCase")]
     FileDone {
