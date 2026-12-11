@@ -1,0 +1,60 @@
+# ---- Rust ----
+/target/
+**/target/
+*.rs.bk
+*.pdb
+
+# ---- 构建产物 ----
+/dist/
+/build/
+*.dll
+*.lib
+*.so
+*.dylib
+*.xcframework/
+*.aar
+*.apk
+*.aab
+*.ipa
+*.msi
+*.dmg
+*.AppImage
+*.deb
+
+# ---- Windows / .NET ----
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+
+# ---- Android ----
+.gradle/
+local.properties
+*.iml
+captures/
+
+# ---- Apple ----
+DerivedData/
+*.xcuserstate
+xcuserdata/
+Pods/
+*.hmap
+
+# ---- Web / 前端壳 ----
+node_modules/
+
+# ---- 证书与本地配置（不入库）----
+*.pem
+*.key
+*.crt
+.env
+.env.local
+config.local.json
+
+# ---- 编辑器与系统 ----
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+*.log
