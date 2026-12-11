@@ -1,0 +1,401 @@
+//! 协议层：HTTP 服务端与客户端。
+//!
+//! 第一版使用明文 HTTP，TLS（rustls + 指纹校验）在 M1 第二阶段接入，
+//! 接口形状保持不变，仅替换传输层。
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Mutex};
+
+use crate::config::Config;
+use crate::discovery::{self, DeviceMap};
+use crate::error::{CoreError, Result};
+use crate::event::{Direction, Event, FileBrief};
+
+// ---------- 协议数据结构 ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMeta {
+    pub id: String,
+    pub file_name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareRequest {
+    pub alias: String,
+    pub files: HashMap<String, FileMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareResponse {
+    pub session_id: String,
+    /// file_id -> 一次性上传令牌
+    pub files: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadQuery {
+    pub session_id: String,
+    pub file_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionFiles {
+    pub files: HashMap<String, FileMeta>,
+}
+
+// ---------- 服务端 ----------
+
+pub struct ServerState {
+    pub alias: String,
+    pub device_id: String,
+    pub port: u16,
+    pub save_dir: PathBuf,
+    pub auto_accept: bool,
+    pub sessions: Mutex<HashMap<String, SessionFiles>>,
+    pub events: mpsc::UnboundedSender<Event>,
+}
+
+struct AppError(StatusCode, String);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+impl From<CoreError> for AppError {
+    fn from(e: CoreError) -> Self {
+        AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+pub fn router(state: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/api/lingxi/v1/info", get(info))
+        .route("/api/lingxi/v1/prepare-upload", post(prepare))
+        .route("/api/lingxi/v1/upload", post(upload))
+        .with_state(state)
+}
+
+async fn info(State(s): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "alias": s.alias,
+        "deviceId": s.device_id,
+        "port": s.port,
+        "protocol": "http",
+        "version": crate::VERSION,
+    }))
+}
+
+async fn prepare(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<PrepareRequest>,
+) -> std::result::Result<Json<PrepareResponse>, AppError> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+
+    let mut tokens = HashMap::new();
+    for id in req.files.keys() {
+        tokens.insert(id.clone(), uuid::Uuid::new_v4().to_string());
+    }
+
+    let total: u64 = req.files.values().map(|f| f.size).sum();
+    let briefs: Vec<FileBrief> = req
+        .files
+        .values()
+        .map(|f| FileBrief {
+            id: f.id.clone(),
+            name: f.file_name.clone(),
+            size: f.size,
+        })
+        .collect();
+
+    {
+        let mut sessions = s.sessions.lock().await;
+        sessions.insert(
+            session_id.clone(),
+            SessionFiles {
+                files: req.files.clone(),
+            },
+        );
+    }
+
+    if s.auto_accept {
+        let _ = s.events.send(Event::IncomingRequest {
+            session_id: session_id.clone(),
+            from: crate::event::Device {
+                id: String::new(),
+                alias: req.alias.clone(),
+                ip: String::new(),
+                port: 0,
+            },
+            files: briefs,
+            total_size: total,
+        });
+    }
+
+    Ok(Json(PrepareResponse {
+        session_id,
+        files: tokens,
+    }))
+}
+
+async fn upload(
+    State(s): State<Arc<ServerState>>,
+    Query(q): Query<UploadQuery>,
+    body: Body,
+) -> std::result::Result<StatusCode, AppError> {
+    let (file_name, total) = {
+        let sessions = s.sessions.lock().await;
+        let sess = sessions.get(&q.session_id).ok_or(AppError(
+            StatusCode::NOT_FOUND,
+            "unknown session".to_string(),
+        ))?;
+        let meta = sess
+            .files
+            .get(&q.file_id)
+            .ok_or(AppError(StatusCode::NOT_FOUND, "unknown file".to_string()))?;
+        (meta.file_name.clone(), meta.size)
+    };
+
+    let safe_name = sanitize_file_name(&file_name)
+        .map_err(|e| AppError(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    tokio::fs::create_dir_all(&s.save_dir)
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let dest = s.save_dir.join(&safe_name);
+    let mut file = tokio::fs::File::create(&dest)
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut stream = body.into_data_stream();
+    let mut sent: u64 = 0;
+    let mut last_report: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| AppError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        sent += chunk.len() as u64;
+
+        // 每 256 KB 上报一次，避免刷爆 UI
+        if sent - last_report >= 256 * 1024 || sent == total {
+            last_report = sent;
+            let _ = s.events.send(Event::Progress {
+                session_id: q.session_id.clone(),
+                file_id: q.file_id.clone(),
+                direction: Direction::Receive,
+                sent,
+                total,
+            });
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = s.events.send(Event::FileDone {
+        session_id: q.session_id.clone(),
+        file_id: q.file_id.clone(),
+        path: dest.to_string_lossy().to_string(),
+    });
+    let _ = s.events.send(Event::SessionDone {
+        session_id: q.session_id.clone(),
+        direction: Direction::Receive,
+        files: 1,
+        bytes: sent,
+    });
+
+    Ok(StatusCode::OK)
+}
+
+/// 文件名清洗：去路径、去控制字符、拦 Windows 保留名。
+pub fn sanitize_file_name(input: &str) -> std::result::Result<String, CoreError> {
+    let base = input.rsplit(['/', '\\']).next().unwrap_or(input).trim();
+
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(CoreError::PathInvalid(input.to_string()));
+    }
+
+    let stem = base.split('.').next().unwrap_or("").to_ascii_uppercase();
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    if RESERVED.contains(&stem.as_str()) {
+        return Err(CoreError::PathInvalid(input.to_string()));
+    }
+    let is_device = if let Some(rest) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    {
+        rest.len() == 1
+            && rest
+                .chars()
+                .next()
+                .map(|c| ('1'..='9').contains(&c))
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    if is_device {
+        return Err(CoreError::PathInvalid(input.to_string()));
+    }
+
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+
+    if cleaned.is_empty() {
+        return Err(CoreError::PathInvalid(input.to_string()));
+    }
+    Ok(cleaned)
+}
+
+/// 启动 HTTP 服务 + 设备发现，阻塞直到进程退出。
+pub async fn serve(
+    cfg: Config,
+    events: mpsc::UnboundedSender<Event>,
+    devices: DeviceMap,
+) -> Result<()> {
+    cfg.validate()?;
+    tokio::fs::create_dir_all(&cfg.save_dir).await?;
+
+    let state = Arc::new(ServerState {
+        alias: cfg.alias.clone(),
+        device_id: cfg.device_id.clone(),
+        port: cfg.port,
+        save_dir: cfg.save_dir.clone(),
+        auto_accept: cfg.auto_accept,
+        sessions: Mutex::new(HashMap::new()),
+        events: events.clone(),
+    });
+
+    let app = router(state);
+
+    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port));
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("bind {addr} failed: {e}"),
+        ))
+    })?;
+
+    discovery::start(&cfg, events.clone(), devices).await?;
+
+    let _ = events.send(Event::CoreReady {
+        version: crate::VERSION.to_string(),
+        device_id: cfg.device_id.clone(),
+        alias: cfg.alias.clone(),
+        port: cfg.port,
+    });
+
+    tracing::info!("lingxi core serving on {addr}, save_dir={:?}", cfg.save_dir);
+
+    axum::serve(listener, app).await.map_err(CoreError::Io)?;
+    Ok(())
+}
+
+// ---------- 客户端 ----------
+
+/// 向目标设备发送单个文件。第一版串行，多文件由调用方循环。
+pub async fn send_file(
+    target: SocketAddr,
+    path: &Path,
+    events: mpsc::UnboundedSender<Event>,
+) -> Result<()> {
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(CoreError::InvalidArgument("not a regular file".into()));
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| CoreError::InvalidArgument("no file name".into()))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let base = format!("http://{target}");
+
+    // 1. 探测对端
+    let _info: serde_json::Value = client
+        .get(format!("{base}/api/lingxi/v1/info"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    // 2. 提交清单，拿会话与令牌
+    let mut files = HashMap::new();
+    files.insert(
+        "f1".to_string(),
+        FileMeta {
+            id: "f1".to_string(),
+            file_name: name,
+            size: meta.len(),
+        },
+    );
+    let prep = PrepareRequest {
+        alias: "sender".to_string(),
+        files,
+    };
+    let resp: PrepareResponse = client
+        .post(format!("{base}/api/lingxi/v1/prepare-upload"))
+        .json(&prep)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let token = resp
+        .files
+        .get("f1")
+        .cloned()
+        .ok_or(CoreError::PeerRejected)?;
+
+    // 3. 流式上传
+    let file = tokio::fs::File::open(path).await?;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = reqwest::Body::wrap_stream(stream);
+
+    let url = format!(
+        "{base}/api/lingxi/v1/upload?sessionId={}&fileId=f1&token={}",
+        resp.session_id, token
+    );
+    let res = client.post(url).body(body).send().await?;
+    if !res.status().is_success() {
+        return Err(CoreError::Http(format!("upload failed: {}", res.status())));
+    }
+
+    let _ = events.send(Event::SessionDone {
+        session_id: resp.session_id,
+        direction: Direction::Send,
+        files: 1,
+        bytes: meta.len(),
+    });
+
+    Ok(())
+}

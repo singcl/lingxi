@@ -1,0 +1,21 @@
+[package]
+name = "lingxi_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "灵犀命令行调试工具"
+
+[[bin]]
+name = "lingxi"
+path = "src/main.rs"
+
+[dependencies]
+lingxi_core = { path = "../core" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

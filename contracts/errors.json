@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "description": "灵犀错误码单一事实源，各端常量由此生成",
+  "errors": {
+    "ERR_INIT": {
+      "severity": "fatal",
+      "message": "核心初始化失败",
+      "uiHint": "端口可能被占用，请检查或更换端口"
+    },
+    "ERR_INVALID_ARG": {
+      "severity": "error",
+      "message": "参数非法",
+      "uiHint": "检查输入的地址或文件路径"
+    },
+    "ERR_NETWORK": {
+      "severity": "error",
+      "message": "网络异常",
+      "uiHint": "确认两台设备在同一 WiFi，且 AP 隔离已关闭"
+    },
+    "ERR_PROTOCOL": {
+      "severity": "error",
+      "message": "协议解析失败",
+      "uiHint": "对端版本可能不兼容"
+    },
+    "ERR_PATH_INVALID": {
+      "severity": "error",
+      "message": "文件名或路径非法",
+      "uiHint": "文件已被拒绝保存，请重命名后重试"
+    },
+    "ERR_PEER_REJECTED": {
+      "severity": "info",
+      "message": "对方拒绝了请求",
+      "uiHint": "对方未接受本次传输"
+    },
+    "ERR_TIMEOUT": {
+      "severity": "error",
+      "message": "超时",
+      "uiHint": "网络较慢或对方无响应，可重试"
+    },
+    "ERR_CANCELLED": {
+      "severity": "info",
+      "message": "已取消",
+      "uiHint": "传输已取消"
+    },
+    "ERR_TLS_FINGERPRINT": {
+      "severity": "fatal",
+      "message": "证书指纹不匹配",
+      "uiHint": "可能存在中间人攻击，已中止连接"
+    },
+    "ERR_DISK_FULL": {
+      "severity": "error",
+      "message": "磁盘空间不足",
+      "uiHint": "清理空间后重试"
+    },
+    "ERR_PANIC": {
+      "severity": "fatal",
+      "message": "核心内部异常",
+      "uiHint": "请提交日志反馈"
+    },
+    "ERR_REENTRANT": {
+      "severity": "error",
+      "message": "回调内调用了 core 接口",
+      "uiHint": "请改为异步调用"
+    }
+  }
+}
